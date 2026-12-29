@@ -157,6 +157,7 @@ profile 的 `cordis.patch.yml`（或本包 `cordis.patch.yml` 默认层）：
 ```bash
 pnpm verify   # 本地 typecheck（shims/ 提供 @deepseek-ai 结构类型）
 pnpm test     # 构建 DSH 无关核心 + 52 项端到端冒烟测试（含安全闸矩阵）
+node tests/live-check.mjs  # 对运行中的实例做安全闸实测（只发 GET/OPTIONS/无效方法，零副作用；默认 127.0.0.1:7310）
 pnpm build:local  # 本地全量构建 lib/（shims 类型校验，产物与宿主构建一致）
 pnpm build    # 完整构建（需要宿主环境提供 @deepseek-ai/* peer 依赖）
 ```
