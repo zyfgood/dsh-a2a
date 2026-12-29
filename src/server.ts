@@ -17,7 +17,11 @@
  * - 所有响应带 `A2A-Version` 头；请求带 `X-A2A-Version`/`A2A-Version` 且
  *   主版本不一致时返回 400（0.3 版本协商）；
  * - 可选 Bearer 鉴权（card 中同步宣告 securitySchemes）；
- * - CORS 放开（浏览器端 A2A 客户端直连调试场景）；
+ * - 安全闸（0.2.2 起）：Host 必须是回环主机名 / publicUrl 主机 / allowedHosts
+ *   （阻挡 DNS 重绑定）；浏览器 Origin 必须是回环来源或 allowedOrigins（默认
+ *   仅本机回环来源，任意端口——DSH GUI 运维面板从这些源直连），不再发 `*`；
+ *   JSON-RPC 只接受 `Content-Type: application/json`（拒绝 text/plain 等
+ *   免预检的"简单请求"形态，CSRF 纵深防御）；
  * - 单轮执行有 turnTimeoutMs 上限，超时任务置 failed；
  * - 已完结任务由 TaskStore 按 TTL 回收。
  *
@@ -29,7 +33,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { Server } from 'node:http'
 import type {
   A2aMessage,
@@ -56,6 +60,64 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024
 
 /** SSE 心跳间隔（注释行，维持代理/负载均衡不断连）。 */
 const SSE_HEARTBEAT_MS = 15_000
+
+/** 默认放行 Host / Origin 的回环主机名（本机网页面板直连的场景）。 */
+export const LOOPBACK_HOSTNAMES: readonly string[] = ['127.0.0.1', 'localhost', '[::1]', '::1']
+
+/**
+ * 从 Host 头取小写主机名（去端口；IPv6 保留方括号形式以便与 `URL().hostname`
+ * 对齐）。空串或畸形值返回 undefined。
+ */
+export function hostnameOfHostHeader(host: string): string | undefined {
+  const value = host.trim().toLowerCase()
+  if (value === '') return undefined
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']')
+    return end === -1 ? undefined : value.slice(0, end + 1)
+  }
+  const colon = value.indexOf(':')
+  return colon === -1 ? value : value.slice(0, colon)
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.includes(hostname)
+}
+
+/**
+ * 规范化浏览器 Origin（`scheme://host[:port]`）：小写、去尾斜杠与路径；
+ * `'null'`（file://、沙箱 iframe）、非 http(s) 与无法解析的值返回 undefined。
+ */
+export function normalizeOrigin(origin: string): string | undefined {
+  const trimmed = origin.trim()
+  if (trimmed === '' || /^null$/i.test(trimmed)) return undefined
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+    return url.origin === 'null' ? undefined : url.origin
+  } catch {
+    return undefined
+  }
+}
+
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    return isLoopbackHostname(new URL(origin).hostname)
+  } catch {
+    return false
+  }
+}
+
+/** JSON-RPC 请求体必须是 `application/json`（允许 `; charset=utf-8` 等参数）。 */
+export function isJsonContentType(value: string | string[] | undefined): boolean {
+  if (typeof value !== 'string') return false
+  return /^application\/json\s*(;|$)/i.test(value.trim())
+}
+
+/** 定长时间比较（两侧先各自 SHA-256，比较耗时不随令牌长度/前缀是否命中而变）。 */
+function secretEquals(candidate: string, expected: string): boolean {
+  const digest = (value: string): Buffer => createHash('sha256').update(value, 'utf8').digest()
+  return timingSafeEqual(digest(candidate), digest(expected))
+}
 
 /** 任务 runner 入参：controller 驱动状态机，message 为本轮用户消息。 */
 export interface RunnerInput {
@@ -95,6 +157,16 @@ export interface A2aServerOptions {
   logger?: A2aLogger
   /** Bearer 令牌；不配置则不鉴权。 */
   bearerToken?: string
+  /**
+   * 允许跨域访问（浏览器 CORS）的来源列表，如 `https://a2a.example.com`。
+   * 默认只放行本机回环来源（任意端口）；`'*'` 恢复对任意来源放开（仅受控环境）。
+   */
+  allowedOrigins?: readonly string[]
+  /**
+   * 额外允许的 Host 头主机名；默认允许回环主机名与 publicUrl 的主机名。
+   * 反代改写 Host 时把实际主机名加进来。
+   */
+  allowedHosts?: readonly string[]
   /** 单轮执行上限（ms）；默认 10 分钟。 */
   turnTimeoutMs?: number
   /** 已完结任务保留时长（ms）；默认 1 小时。 */
@@ -108,12 +180,17 @@ interface SseSession {
   close(): void
 }
 
+type OriginCheck = { ok: true; origin?: string } | { ok: false }
+
 export class A2aServer {
   private readonly store = new TaskStore()
   private readonly http: Server
   private readonly logger: A2aLogger
   private readonly turnTimeoutMs: number
   private readonly taskTtlMs: number
+  private readonly allowedOrigins: Set<string>
+  private readonly allowAnyOrigin: boolean
+  private readonly allowedHosts: Set<string>
   private readonly sseSessions = new Set<SseSession>()
   private gcTimer: ReturnType<typeof setInterval> | undefined
   private started = false
@@ -122,6 +199,38 @@ export class A2aServer {
     this.logger = options.logger ?? silentLogger
     this.turnTimeoutMs = options.turnTimeoutMs ?? 600_000
     this.taskTtlMs = options.taskTtlMs ?? 3_600_000
+    this.allowedOrigins = new Set()
+    this.allowAnyOrigin = false
+    for (const entry of options.allowedOrigins ?? []) {
+      if (entry.trim() === '*') {
+        this.allowAnyOrigin = true
+        continue
+      }
+      const normalized = normalizeOrigin(entry)
+      if (normalized === undefined) {
+        this.logger.warn(`a2a: allowedOrigins 条目无效已忽略：${JSON.stringify(entry)}`)
+      } else {
+        this.allowedOrigins.add(normalized)
+      }
+    }
+    if (this.allowAnyOrigin) {
+      this.logger.warn('a2a: allowedOrigins 含 "*"，CORS 对任意来源放开——仅限受控环境')
+    }
+    this.allowedHosts = new Set()
+    for (const entry of options.allowedHosts ?? []) {
+      const hostname = hostnameOfHostHeader(entry)
+      if (hostname === undefined) {
+        this.logger.warn(`a2a: allowedHosts 条目无效已忽略：${JSON.stringify(entry)}`)
+      } else {
+        this.allowedHosts.add(hostname)
+      }
+    }
+    try {
+      const publicHostname = new URL(options.publicUrl).hostname
+      if (publicHostname !== '') this.allowedHosts.add(publicHostname.toLowerCase())
+    } catch {
+      // publicUrl 无法解析：跳过（Host 校验仍按回环名 + allowedHosts 进行）
+    }
     this.http = createServer((req, res) => {
       this.handle(req, res).catch((error: unknown) => {
         this.logger.error('a2a: 处理请求时未捕获异常', error)
@@ -172,10 +281,27 @@ export class A2aServer {
   // ── 请求路由 ────────────────────────────────────────────────────────
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.setCommonHeaders(res)
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Vary', 'Origin')
+    // 安全闸 1：Host 必须是回环主机名 / publicUrl 主机 / allowedHosts。
+    // 阻挡 DNS 重绑定——攻击者域名解析到 127.0.0.1 时 Host 头是他的域名而非回环名。
+    if (!this.checkHost(req)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'forbidden：Host 不在允许列表（回环主机名、publicUrl 主机或 allowedHosts）' }))
+      return
+    }
+    // 安全闸 2：浏览器 Origin 必须是回环来源或 allowedOrigins，通过者回显其 Origin；
+    // 无 Origin 头 = 非浏览器客户端（curl / 服务端 SDK），放行。
+    const originCheck = this.checkOrigin(req)
+    if (!originCheck.ok) {
+      res.writeHead(403, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'forbidden：Origin 不在允许列表（默认仅本机回环来源；跨域网页客户端请配置 allowedOrigins）' }))
+      return
+    }
+    this.setCommonHeaders(res, originCheck.origin)
     const url = new URL(req.url ?? '/', 'http://a2a.local')
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, this.corsHeaders())
+      res.writeHead(204)
       res.end()
       return
     }
@@ -190,10 +316,17 @@ export class A2aServer {
       return
     }
     if (req.method === 'POST' && this.isRpcPath(url.pathname)) {
+      // 安全闸 3：JSON-RPC 只接受 application/json——拒绝 text/plain 等免预检的
+      // "简单请求"形态，即便来源校验被绕过也不能以此驱动 agent（纵深防御）。
+      if (!isJsonContentType(req.headers['content-type'])) {
+        res.writeHead(415, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'unsupported media type：JSON-RPC 请求必须使用 Content-Type: application/json' }))
+        return
+      }
       await this.handleRpc(req, res)
       return
     }
-    res.writeHead(404, { 'Content-Type': 'application/json', ...this.corsHeaders() })
+    res.writeHead(404, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ error: 'not found' }))
   }
 
@@ -207,18 +340,44 @@ export class A2aServer {
     }
   }
 
-  private setCommonHeaders(res: ServerResponse): void {
+  private setCommonHeaders(res: ServerResponse, origin?: string): void {
     res.setHeader('A2A-Version', PROTOCOL_VERSION)
-    for (const [key, value] of Object.entries(this.corsHeaders())) res.setHeader(key, value)
+    for (const [key, value] of Object.entries(this.corsHeaders(origin))) res.setHeader(key, value)
   }
 
-  private corsHeaders(): Record<string, string> {
+  /**
+   * CORS 响应头：只为通过来源校验的浏览器请求回显其 Origin（不发 `*`）；
+   * `allowedOrigins: ['*']` 时才发 `*`。无 Origin 头（非浏览器客户端）不发 CORS 头。
+   */
+  private corsHeaders(origin?: string): Record<string, string> {
+    if (origin === undefined) return {}
     return {
-      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Origin': this.allowAnyOrigin ? '*' : origin,
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-A2A-Version, A2A-Version',
       'Access-Control-Expose-Headers': 'A2A-Version',
+      'Access-Control-Max-Age': '600',
     }
+  }
+
+  /** Host 头主机名 ∈ 回环名 ∪ allowedHosts ∪ publicUrl 主机。 */
+  private checkHost(req: IncomingMessage): boolean {
+    const raw = req.headers.host
+    if (typeof raw !== 'string') return false
+    const hostname = hostnameOfHostHeader(raw)
+    return hostname !== undefined && (isLoopbackHostname(hostname) || this.allowedHosts.has(hostname))
+  }
+
+  /** Origin 校验：无 Origin 放行；`'null'`/畸形/多值拒绝；回环来源或白名单放行。 */
+  private checkOrigin(req: IncomingMessage): OriginCheck {
+    const raw = req.headers.origin
+    if (raw === undefined) return { ok: true }
+    if (typeof raw !== 'string') return { ok: false }
+    if (this.allowAnyOrigin) return { ok: true, origin: raw.trim() === '' ? undefined : raw.trim() }
+    const origin = normalizeOrigin(raw)
+    if (origin === undefined) return { ok: false }
+    if (isLoopbackOrigin(origin) || this.allowedOrigins.has(origin)) return { ok: true, origin }
+    return { ok: false }
   }
 
   private serveCard(req: IncomingMessage, res: ServerResponse): void {
@@ -226,7 +385,7 @@ export class A2aServer {
     const body = accept.includes('text/html')
       ? `<html><body><pre>${JSON.stringify(this.options.card, null, 2)}</pre></body></html>`
       : JSON.stringify(this.options.card, null, 2)
-    res.writeHead(200, { 'Content-Type': 'application/json', ...this.corsHeaders() })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(body)
   }
 
@@ -236,7 +395,6 @@ export class A2aServer {
       res.writeHead(401, {
         'Content-Type': 'application/json',
         'WWW-Authenticate': 'Bearer realm="a2a"',
-        ...this.corsHeaders(),
       })
       res.end(JSON.stringify({ error: 'unauthorized：缺少或错误的 Bearer 令牌' }))
       return
@@ -259,7 +417,7 @@ export class A2aServer {
         },
         card: this.options.card,
       }
-      res.writeHead(200, { 'Content-Type': 'application/json', ...this.corsHeaders() })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(body, null, 2))
       return
     }
@@ -267,7 +425,7 @@ export class A2aServer {
     const limitParam = Number(url.searchParams.get('limit') ?? '50')
     const limit = Number.isFinite(limitParam) ? Math.floor(limitParam) : 50
     const tasks = this.store.listSummaries(limit)
-    res.writeHead(200, { 'Content-Type': 'application/json', ...this.corsHeaders() })
+    res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ tasks }, null, 2))
   }
 
@@ -330,9 +488,10 @@ export class A2aServer {
 
   private checkAuth(req: IncomingMessage): boolean {
     const header = req.headers.authorization
-    if (typeof header !== 'string') return false
+    const expected = this.options.bearerToken
+    if (typeof header !== 'string' || expected === undefined) return false
     const match = /^Bearer\s+(.+)$/i.exec(header.trim())
-    return match !== null && match[1].trim() === this.options.bearerToken
+    return match !== null && secretEquals(match[1].trim(), expected)
   }
 
   private async readBody(req: IncomingMessage, res: ServerResponse): Promise<string | undefined> {

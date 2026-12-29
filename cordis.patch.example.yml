@@ -41,5 +41,9 @@
 #     host: 0.0.0.0
 #     publicUrl: https://a2a.example.com/    # 写进 Agent Card 的 url 字段
 #     bearerToken: 'env:A2A_TOKEN'           # 环境变量引用，密钥不落盘
+#     # 安全闸（0.2.2 起默认开启）：Host 必须是回环名/publicUrl 主机/allowedHosts；
+#     # 浏览器 Origin 必须是回环来源（任意端口）或 allowedOrigins；POST 必须 application/json
+#     allowedOrigins: ['https://a2a.example.com']   # 部署在其他主机的网页客户端才需要
+#     allowedHosts: []                       # 反代改写 Host 时填实际主机名
 #     turnTimeoutMs: 600000                  # 单轮上限，超时任务置 failed
 #     taskTtlMs: 3600000                     # 已完结任务的内存保留时长

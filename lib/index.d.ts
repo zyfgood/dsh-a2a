@@ -50,6 +50,19 @@ export interface Config {
     publicUrl?: string;
     /** Bearer 鉴权令牌；支持 `env:VAR`。不配置则开放访问。 */
     bearerToken?: string;
+    /**
+     * 允许跨域访问（浏览器 CORS）的来源列表，如 `https://a2a.example.com`。
+     * 默认只放行本机回环来源（http(s)://127.0.0.1 / localhost / [::1]，任意端口——
+     * DSH GUI 的运维面板从这些源直连）。其他主机上的网页客户端需在此登记；
+     * `'*'` 恢复对任意来源放开（不推荐，仅受控环境）。
+     */
+    allowedOrigins?: string[];
+    /**
+     * 额外允许的 Host 头主机名；默认允许回环主机名与 publicUrl 的主机名
+     * （阻挡 DNS 重绑定）。反代改写 Host、或 host 改 0.0.0.0 又未配 publicUrl 时，
+     * 把客户端实际访问的主机名加进来。
+     */
+    allowedHosts?: string[];
     /** Agent Card 中的名称。 */
     agentName?: string;
     /** Agent Card 中的描述。 */

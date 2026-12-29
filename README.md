@@ -8,7 +8,7 @@ DSH 内置的互操作走 ACP + MCP，不包含 A2A；本插件补上这块拼�
   - Agent Card：`/.well-known/agent-card.json`（0.3.x）与 `/.well-known/agent.json`（0.2.x 兼容）
   - JSON-RPC 2.0：`message/send`（同步）、`message/stream`（SSE 流式）、`tasks/get`、`tasks/cancel`、`tasks/resubscribe`（断线续订）、`agent/authenticatedExtendedCard`
   - 任务生命周期 `submitted → working → completed/failed/canceled`，支持 `input-required` 暂停与 taskId 多轮续答
-  - 版本协商（`A2A-Version` / `X-A2A-Version` 头）、可选 Bearer 鉴权、CORS、单轮超时、任务 TTL 回收
+  - 版本协商（`A2A-Version` / `X-A2A-Version` 头）、可选 Bearer 鉴权、安全闸（Host 白名单防 DNS 重绑定、CORS 默认仅本机回环来源、JSON-RPC 只收 `application/json`，见「安全模型」）、单轮超时、任务 TTL 回收
 - **客户端方向（出站）**：注册 `a2a_*` 模型工具，让任意 DSH agent 直接呼叫远端 A2A agent
   - `a2a_discover` / `a2a_send` / `a2a_task_status` / `a2a_cancel`
   - 地址白名单（`clientAllowPatterns`）控制 agent 可呼叫的目标
@@ -16,7 +16,7 @@ DSH 内置的互操作走 ACP + MCP，不包含 A2A；本插件补上这块拼�
   - 服务器状态：运行中/模式/地址/协议版本/鉴权 + curl 验证命令一键复制
   - 实时任务板：最近任务的状态徽标/上下文/产物数，非终态任务一键取消（5s 自动刷新）
   - 远端 agent 目录：保存常用远端地址，浏览器直连拉取其 Agent Card（名称/版本/技能）
-  - 数据来自 A2A 服务器自带的 `/admin/status`、`/admin/tasks` 端点（Bearer 门禁同 JSON-RPC）
+  - 数据来自 A2A 服务器自带的 `/admin/status`、`/admin/tasks` 端点（Bearer 门禁同 JSON-RPC；面板从 DSH GUI 的回环源直连，默认安全闸放行）
 
 零运行时依赖（纯 Node ≥20 stdlib + 全局 fetch），与 [dsh-feishu-bot](https://github.com/zyfgood/dsh-feishu-bot) 同一插件体系。
 
@@ -91,10 +91,12 @@ profile 的 `cordis.patch.yml`（或本包 `cordis.patch.yml` 默认层）：
 
 | 配置 | 默认 | 说明 |
 |---|---|---|
-| `host` | `127.0.0.1` | 监听地址；公网暴露改 `0.0.0.0` 并配合鉴权 |
+| `host` | `127.0.0.1` | 监听地址；公网暴露改 `0.0.0.0` 并配合 `bearerToken` + `publicUrl`（或 `allowedHosts`） |
 | `port` | `7310` | 监听端口（`0` = 系统分配） |
 | `publicUrl` | 按监听地址推导 | 写入 Agent Card 的 `url`；反代/TLS 部署时必须配置为外部可达地址 |
 | `bearerToken` | 无 | Bearer 鉴权令牌，支持 `env:VAR`；配置后卡片宣告 `bearerAuth` |
+| `allowedOrigins` | 仅本机回环来源 | 允许跨域访问的浏览器来源列表（如 `https://a2a.example.com`）；默认放行 `http(s)://127.0.0.1` / `localhost` / `[::1]` 任意端口；`['*']` 恢复全放开（不推荐） |
+| `allowedHosts` | 回环主机名 + `publicUrl` 主机 | 额外允许的 Host 头主机名（反代改写 Host、或 `0.0.0.0` 又未配 `publicUrl` 时必填） |
 | `agentName` / `agentDescription` / `agentVersion` | `DSH Agent` / … | Agent Card 元信息 |
 | `skills` | 内置一条 dsh-agent 技能 | Agent Card 技能清单 |
 | `mode` | `agent` | 入站处理模式：`agent` / `llm` / `echo`（见下） |
@@ -116,6 +118,27 @@ profile 的 `cordis.patch.yml`（或本包 `cordis.patch.yml` 默认层）：
 - **`llm`**：`ctx.llm` 直答（自包含轻量模式，不建 agent 会话，短期记忆按 `maxHistory`）。
 - **`echo`**：回显原文，验证链路。
 
+### 安全模型（v0.2.2 起）
+
+服务器默认监听 `127.0.0.1`，但「只有本机能连」不等于安全：用户在浏览器里打开任意网页，该网页就能向本机端口发请求（CSRF / 跨域读取），DNS 重绑定还能把攻击者域名解析到 `127.0.0.1`。v0.2.1 及更早版本对此没有任何防护（CORS 一律 `*`、不校验 Host / Content-Type），**v0.2.2 起默认加三道闸**：
+
+| 闸 | 规则 | 不满足时 | 防什么 |
+|---|---|---|---|
+| Host | 主机名必须是回环名（`127.0.0.1` / `localhost` / `[::1]`）、`publicUrl` 的主机名或 `allowedHosts` 之一 | `403` | DNS 重绑定（攻击者域名 → 127.0.0.1 时 Host 头不是回环名） |
+| Origin | 浏览器请求的 `Origin` 必须是回环来源（任意端口）或 `allowedOrigins` 之一；通过者回显该 Origin（不再发 `*`）；无 `Origin` 头（curl / 服务端 SDK）放行 | `403`，且不带任何 CORS 头 | 恶意网页跨域读 Agent Card / `/admin/*` / 任务 history、或直接 `message/send` 驱动 agent |
+| Content-Type | `POST` JSON-RPC 必须是 `application/json`（允许 `; charset=utf-8`） | `415` | `text/plain` 等免预检的「简单请求」直接驱动 agent |
+
+默认放行回环来源是为了 DSH GUI 自带的运维面板（它从 `http://127.0.0.1:<GUI 端口>` 这类回环源直连 7310）。回环来源是安全的：攻击者网页不可能以 `127.0.0.1` / `localhost` 作为来源（重绑定后 `Origin` 仍是攻击者域名）。
+
+升级注意（v0.2.1 → v0.2.2）：
+
+- 其他主机上的**网页**客户端（如部署在 `https://a2a.example.com` 的 Web A2A 客户端）需要在服务器配置 `allowedOrigins: ['https://a2a.example.com']`；非浏览器客户端（curl、a2a-python / a2a-java SDK、本插件出站工具）不受影响。
+- `host: 0.0.0.0` 部署必须配置 `publicUrl`（客户端实际访问的地址）或 `allowedHosts`，否则 Host 校验会 `403`。
+- 用 `text/plain` 发 JSON-RPC 的非标准客户端会收到 `415`，请改为 `application/json`（A2A 规范要求）。
+- 想完全恢复旧行为：`allowedOrigins: ['*']`（启动时打 warn，仅限受控环境）。
+
+无论版本如何，公网 / 隧道 / 反代暴露时**必须**配置 `bearerToken`——三道闸针对的是浏览器侧攻击，不替代鉴权。`agent` 模式下自动创建的会话沿用 profile 的默认权限预设，请确认该预设是否允许免审批执行工具。
+
 ## 四、出站：agent 调用远端 A2A
 
 插件默认注册 4 个模型工具（`tools: false` 关闭）：
@@ -133,7 +156,7 @@ profile 的 `cordis.patch.yml`（或本包 `cordis.patch.yml` 默认层）：
 
 ```bash
 pnpm verify   # 本地 typecheck（shims/ 提供 @deepseek-ai 结构类型）
-pnpm test     # 构建 DSH 无关核心 + 35 项端到端冒烟测试
+pnpm test     # 构建 DSH 无关核心 + 52 项端到端冒烟测试（含安全闸矩阵）
 pnpm build:local  # 本地全量构建 lib/（shims 类型校验，产物与宿主构建一致）
 pnpm build    # 完整构建（需要宿主环境提供 @deepseek-ai/* peer 依赖）
 ```

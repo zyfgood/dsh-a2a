@@ -16,12 +16,22 @@
  *  10. Bearer 鉴权（401/通过、卡片 securitySchemes）
  *  11. A2aClient 回环（card 发现、sendForText 流式与同步两条路径）
  *  12. matchesAllowlist 白名单纯函数
+ *  13. 安全闸（0.2.2）：Host 白名单（DNS 重绑定）、Origin 白名单（默认仅回环来源、
+ *      回显具体 Origin 不发 *）、JSON-RPC 只收 application/json（text/plain 简单请求 415）
  *
  * 运行：node tests/smoke.mjs（失败非零退出）。
  */
 
 import { strict as assert } from 'node:assert'
-import { A2aServer, silentLogger } from '../lib/server.js'
+import { request as httpRequest } from 'node:http'
+import {
+  A2aServer,
+  hostnameOfHostHeader,
+  isJsonContentType,
+  isLoopbackOrigin,
+  normalizeOrigin,
+  silentLogger,
+} from '../lib/server.js'
 import { buildAgentCard } from '../lib/protocol.js'
 import { A2aClient, matchesAllowlist } from '../lib/client.js'
 
@@ -112,9 +122,27 @@ async function startServer(options = {}) {
     turnTimeoutMs: 5000,
     taskTtlMs: 600_000,
     ...(options.bearerToken !== undefined ? { bearerToken: options.bearerToken } : {}),
+    ...(options.allowedOrigins !== undefined ? { allowedOrigins: options.allowedOrigins } : {}),
+    ...(options.allowedHosts !== undefined ? { allowedHosts: options.allowedHosts } : {}),
   })
   await server.start()
   return { server, url: server.address, runner }
+}
+
+/** 原始 HTTP 请求：可自由设置 Host / Origin / Content-Type（不经 fetch 规范化）。 */
+function raw(port, { method = 'GET', path = '/', headers = {}, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') })
+      })
+    })
+    req.on('error', reject)
+    if (body !== undefined) req.write(body)
+    req.end()
+  })
 }
 
 function rpcId() {
@@ -519,6 +547,171 @@ const main = async () => {
   })
 
   await authServer.server.stop()
+
+  // ── 安全闸：Host / Origin / Content-Type（默认配置）──────────────────
+
+  const secServer = await startServer()
+  const secPort = Number(new URL(secServer.url).port)
+  const cardPath = '/.well-known/agent-card.json'
+  const sendBody = (id, text) => JSON.stringify({ jsonrpc: '2.0', id, method: 'message/send', params: messageSendParams(text) })
+  const taskTotal = async () => {
+    const response = await fetch(`${secServer.url.replace(/\/$/, '')}/admin/status`)
+    return (await response.json()).tasks.total
+  }
+
+  await test('安全闸：外域 Origin 读卡片 403 且不带 ACAO', async () => {
+    const r = await raw(secPort, { path: cardPath, headers: { Origin: 'https://evil.example' } })
+    assert.equal(r.status, 403)
+    assert.equal(r.headers['access-control-allow-origin'], undefined)
+    assert.match(r.text, /Origin/)
+  })
+
+  await test('安全闸：外域 Origin 读 /admin/tasks 与 /admin/status 403', async () => {
+    for (const path of ['/admin/tasks?limit=5', '/admin/status']) {
+      const r = await raw(secPort, { path, headers: { Origin: 'https://evil.example' } })
+      assert.equal(r.status, 403, path)
+    }
+  })
+
+  await test('安全闸：外域 Origin 预检（OPTIONS）403', async () => {
+    const r = await raw(secPort, {
+      method: 'OPTIONS',
+      path: '/',
+      headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' },
+    })
+    assert.equal(r.status, 403)
+    assert.equal(r.headers['access-control-allow-origin'], undefined)
+  })
+
+  await test('安全闸：外域 Origin + application/json 发 message/send 403，runner 未被调用', async () => {
+    const before = await taskTotal()
+    const r = await raw(secPort, { method: 'POST', path: '/', headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' }, body: sendBody(1, 'csrf') })
+    assert.equal(r.status, 403)
+    assert.equal(await taskTotal(), before)
+  })
+
+  await test('安全闸：Origin: null（file:// / 沙箱 iframe）403', async () => {
+    const r = await raw(secPort, { path: cardPath, headers: { Origin: 'null' } })
+    assert.equal(r.status, 403)
+  })
+
+  await test('安全闸：伪造 Host（DNS 重绑定形态）403，无 Origin 也不行', async () => {
+    const r = await raw(secPort, { path: cardPath, headers: { Host: 'attacker.example:7310' } })
+    assert.equal(r.status, 403)
+    assert.match(r.text, /Host/)
+  })
+
+  await test('安全闸：Host 为回环别名 localhost:<port> 放行', async () => {
+    const r = await raw(secPort, { path: cardPath, headers: { Host: `localhost:${secPort}` } })
+    assert.equal(r.status, 200)
+  })
+
+  await test('安全闸：text/plain 简单请求（免预检）415，runner 未被调用', async () => {
+    const before = await taskTotal()
+    const r = await raw(secPort, { method: 'POST', path: '/', headers: { Origin: 'http://127.0.0.1:50542', 'Content-Type': 'text/plain' }, body: sendBody(2, 'simple') })
+    assert.equal(r.status, 415)
+    assert.equal(await taskTotal(), before)
+  })
+
+  await test('安全闸：缺 Content-Type 的 POST 415', async () => {
+    const r = await raw(secPort, { method: 'POST', path: '/', body: sendBody(3, 'no-ct') })
+    assert.equal(r.status, 415)
+  })
+
+  await test('安全闸：application/json; charset=utf-8 放行并进入 JSON-RPC 分发', async () => {
+    const r = await raw(secPort, {
+      method: 'POST',
+      path: '/',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tasks/get', params: { id: 'nope' } }),
+    })
+    assert.equal(r.status, 200)
+    assert.match(r.text, /-32001/)
+  })
+
+  await test('安全闸：回环来源任意端口放行，ACAO 回显具体 Origin + Vary + nosniff', async () => {
+    const r = await raw(secPort, { path: cardPath, headers: { Origin: 'http://127.0.0.1:50542' } })
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['access-control-allow-origin'], 'http://127.0.0.1:50542')
+    assert.equal(r.headers.vary, 'Origin')
+    assert.equal(r.headers['x-content-type-options'], 'nosniff')
+  })
+
+  await test('安全闸：无 Origin（curl / 服务端 SDK）放行且不发 ACAO', async () => {
+    const r = await raw(secPort, { path: cardPath })
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['access-control-allow-origin'], undefined)
+  })
+
+  await test('安全闸：回环来源 + application/json 可正常驱动 runner（运维面板路径）', async () => {
+    const r = await raw(secPort, { method: 'POST', path: '/', headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' }, body: sendBody(5, 'panel') })
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['access-control-allow-origin'], 'http://localhost:3000')
+    assert.equal(JSON.parse(r.text).result.status.state, 'completed')
+  })
+
+  await secServer.server.stop()
+
+  // ── 安全闸：allowedOrigins / allowedHosts / '*' ──────────────────────
+
+  const secAllow = await startServer({
+    allowedOrigins: ['https://A2A.Example.com/', 'not a url'], // 大小写/尾斜杠规范化；坏条目忽略
+    allowedHosts: ['a2a.internal'],
+  })
+  const secAllowPort = Number(new URL(secAllow.url).port)
+
+  await test('安全闸：allowedOrigins 登记的外域放行并回显；未登记外域仍 403', async () => {
+    const ok = await raw(secAllowPort, { path: '/.well-known/agent-card.json', headers: { Origin: 'https://a2a.example.com' } })
+    assert.equal(ok.status, 200)
+    assert.equal(ok.headers['access-control-allow-origin'], 'https://a2a.example.com')
+    const no = await raw(secAllowPort, { path: '/.well-known/agent-card.json', headers: { Origin: 'https://evil.example' } })
+    assert.equal(no.status, 403)
+  })
+
+  await test('安全闸：allowedHosts 登记的 Host 放行', async () => {
+    const r = await raw(secAllowPort, { path: '/.well-known/agent-card.json', headers: { Host: 'a2a.internal:7310' } })
+    assert.equal(r.status, 200)
+  })
+
+  await secAllow.server.stop()
+
+  const secStar = await startServer({ allowedOrigins: ['*'] })
+  const secStarPort = Number(new URL(secStar.url).port)
+
+  await test("安全闸：allowedOrigins: ['*'] 恢复全放开（ACAO 回 *，仅受控环境）", async () => {
+    const r = await raw(secStarPort, { path: '/.well-known/agent-card.json', headers: { Origin: 'https://evil.example' } })
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['access-control-allow-origin'], '*')
+  })
+
+  await secStar.server.stop()
+
+  // ── 安全闸纯函数 ──────────────────────────────────────────────────
+
+  await test('安全闸纯函数：hostnameOfHostHeader / normalizeOrigin / isLoopbackOrigin / isJsonContentType', () => {
+    assert.equal(hostnameOfHostHeader('127.0.0.1:7310'), '127.0.0.1')
+    assert.equal(hostnameOfHostHeader('LocalHost'), 'localhost')
+    assert.equal(hostnameOfHostHeader('[::1]:7310'), '[::1]')
+    assert.equal(hostnameOfHostHeader('[::1]'), '[::1]')
+    assert.equal(hostnameOfHostHeader('a2a.example.com:443'), 'a2a.example.com')
+    assert.equal(hostnameOfHostHeader('  '), undefined)
+    assert.equal(hostnameOfHostHeader('[bad'), undefined)
+    assert.equal(normalizeOrigin('https://A2A.Example.com/'), 'https://a2a.example.com')
+    assert.equal(normalizeOrigin('http://127.0.0.1:50542/some/path'), 'http://127.0.0.1:50542')
+    assert.equal(normalizeOrigin('null'), undefined)
+    assert.equal(normalizeOrigin('chrome-extension://abc'), undefined)
+    assert.equal(normalizeOrigin('not a url'), undefined)
+    assert.equal(isLoopbackOrigin('http://[::1]:1'), true)
+    assert.equal(isLoopbackOrigin('http://localhost'), true)
+    assert.equal(isLoopbackOrigin('http://127.0.0.1.evil.com'), false)
+    assert.equal(isLoopbackOrigin('https://evil.example'), false)
+    assert.equal(isJsonContentType('application/json'), true)
+    assert.equal(isJsonContentType('application/json; charset=utf-8'), true)
+    assert.equal(isJsonContentType('Application/JSON'), true)
+    assert.equal(isJsonContentType('text/plain'), false)
+    assert.equal(isJsonContentType(undefined), false)
+    assert.equal(isJsonContentType(['application/json']), false)
+  })
 
   // ── matchesAllowlist 纯函数 ───────────────────────────────────────
 
